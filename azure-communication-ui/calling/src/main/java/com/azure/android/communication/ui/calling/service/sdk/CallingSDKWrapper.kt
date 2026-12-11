@@ -53,6 +53,7 @@ import java.util.Collections
 import java.util.Date
 </CALL_START_TIME> */
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 import com.azure.android.communication.calling.LocalVideoStream as NativeLocalVideoStream
 
 internal class CallingSDKWrapper(
@@ -66,6 +67,9 @@ internal class CallingSDKWrapper(
     private val isOnCallEndTerminateForAll: Boolean = false,
     </END_CALL_FOR_ALL> */
 ) : CallingSDK {
+    private val isDisposed = AtomicBoolean(false)
+    private var setupStarted = false
+    private val setupFinished = CompletableFuture<Void>()
     private var nullableCall: Call? = null
     private var callClient: CallClient? = null
 
@@ -305,18 +309,47 @@ internal class CallingSDKWrapper(
         return future
     }
 
+    @Synchronized
     override fun dispose() {
+        if (!isDisposed.compareAndSet(false, true)) {
+            return
+        }
         callingSDKEventHandler.dispose()
-        cleanupResources()
+        // The shared initializer also serves incoming calls; retain its agent until it is explicitly disposed.
+        setupCallCompletableFuture.completeExceptionally(IllegalStateException("Calling SDK wrapper is disposed"))
+        if (setupStarted) {
+            setupFinished.whenComplete { _, _ ->
+                synchronized(this) {
+                    cleanupResources()
+                }
+            }
+        } else {
+            cleanupResources()
+        }
     }
 
     override fun setupCall(): CompletableFuture<Void> {
+        synchronized(this) {
+            if (isDisposed.get()) {
+                return CompletableFuture<Void>().also {
+                    it.completeExceptionally(IllegalStateException("Calling SDK wrapper is disposed"))
+                }
+            }
+            if (setupStarted) {
+                return setupCallCompletableFuture
+            }
+            setupStarted = true
+        }
         val setupCallClientFuture = callingSDKInitializer.setupCallClient()!!
 
         setupCallClientFuture
             .thenCompose {
-                this.callClient = it
-                CompletableFuture.allOf(createDeviceManager(), createCallAgent())
+                val deviceManager = synchronized(this) {
+                    check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                    this.callClient = it
+                    createDeviceManager()
+                }
+                CompletableFuture.allOf(deviceManager, createCallAgent())
             }
             .whenComplete { _, error ->
                 if (error != null) {
@@ -324,6 +357,7 @@ internal class CallingSDKWrapper(
                 } else {
                     setupCallCompletableFuture.complete(null)
                 }
+                setupFinished.complete(null)
             }
 
         return setupCallCompletableFuture
@@ -349,27 +383,32 @@ internal class CallingSDKWrapper(
     ): CompletableFuture<Void> {
         val startCallCompletableFuture = CompletableFuture<Void>()
         createCallAgent().thenAccept { agent: CallAgent ->
-            val audioOptions = OutgoingAudioOptions()
-            audioOptions.isMuted = (audioState.operation != AudioOperationalStatus.ON)
-            // it is possible to have camera state not on, (Example: waiting for local video stream)
-            // if camera on is in progress, the waiting will make sure for starting call with right state
-            if (camerasCountStateFlow.value != 0 && cameraState.operation != CameraOperationalStatus.OFF) {
-                getLocalVideoStream().whenComplete { videoStream, error ->
-                    val videoOptions = OutgoingVideoOptions()
-                    if (error == null) {
-                        val localVideoStreams =
-                            arrayOf(videoStream.native as NativeLocalVideoStream)
-                        videoOptions.setOutgoingVideoStreams(localVideoStreams.asList())
+            synchronized(this) {
+                check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                val audioOptions = OutgoingAudioOptions()
+                audioOptions.isMuted = (audioState.operation != AudioOperationalStatus.ON)
+                // Camera startup may still be waiting for a local video stream.
+                if (camerasCountStateFlow.value != 0 && cameraState.operation != CameraOperationalStatus.OFF) {
+                    getLocalVideoStream().whenComplete { videoStream, error ->
+                        synchronized(this) {
+                            check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                            val videoOptions = OutgoingVideoOptions()
+                            if (error == null) {
+                                val localVideoStreams =
+                                    arrayOf(videoStream.native as NativeLocalVideoStream)
+                                videoOptions.setOutgoingVideoStreams(localVideoStreams.asList())
+                            }
+                            connectCall(agent, audioOptions, videoOptions)
+                            startCallCompletableFuture.complete(null)
+                        }
+                    }.exceptionally { error ->
+                        onJoinCallFailed(startCallCompletableFuture, error)
                     }
-                    connectCall(agent, audioOptions, videoOptions)
-                }.exceptionally { error ->
-                    onJoinCallFailed(startCallCompletableFuture, error)
+                } else {
+                    connectCall(agent, audioOptions, null)
+                    startCallCompletableFuture.complete(null)
                 }
-            } else {
-                connectCall(agent, audioOptions, null)
             }
-
-            startCallCompletableFuture.complete(null)
         }
             .exceptionally { error ->
                 onJoinCallFailed(startCallCompletableFuture, error)
@@ -436,45 +475,39 @@ internal class CallingSDKWrapper(
     }
 
     override fun getLocalVideoStream(): CompletableFuture<LocalVideoStream> {
-        val result = CompletableFuture<LocalVideoStream>()
-        setupCallCompletableFuture.whenComplete { _, error ->
-            if (error == null) {
-                val localVideoStreamCompletableFuture = getLocalVideoStreamCompletableFuture()
-
-                if (localVideoStreamCompletableFuture.isDone) {
-                    result.complete(localVideoStreamCompletableFuture.get())
-                } else if (!canCreateLocalVideoStream()) {
-                    // cleanUpResources() could have been called before this, so we need to check if it's still
-                    // alright to call initializeCameras()
-                    result.complete(null)
-                } else {
-                    initializeCameras().whenComplete { _, error ->
-                        if (error != null) {
-                            localVideoStreamCompletableFuture.completeExceptionally(error)
-                            result.completeExceptionally(error)
-                        } else {
-                            val desiredCamera = if (isAndroidTV(context)) {
-                                getCameraByFacingTypeSelection()
-                            } else {
-                                getCamera(CameraFacing.FRONT)
-                            }
-
-                            localVideoStreamCompletableFuture.complete(
+        return setupCallCompletableFuture.thenCompose {
+            synchronized(this) {
+                check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                val stream = getLocalVideoStreamCompletableFuture()
+                if (!stream.isDone) {
+                    initializeCameras()
+                        .thenApply {
+                            synchronized(this) {
+                                check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                                val desiredCamera = if (isAndroidTV(context)) {
+                                    getCameraByFacingTypeSelection()
+                                } else {
+                                    getCamera(CameraFacing.FRONT)
+                                }
                                 LocalVideoStreamWrapper(
                                     NativeLocalVideoStream(
                                         desiredCamera,
                                         context
                                     )
                                 )
-                            )
-                            result.complete(localVideoStreamCompletableFuture.get())
+                            }
                         }
-                    }
+                        .whenComplete { video, error ->
+                            if (error != null) {
+                                stream.completeExceptionally(error)
+                            } else {
+                                stream.complete(video)
+                            }
+                        }
                 }
+                stream
             }
         }
-
-        return result
     }
 
     override fun setTelecomManagerAudioRoute(audioRoute: Int) {
@@ -610,14 +643,24 @@ internal class CallingSDKWrapper(
     //endregion
 
     private fun createCallAgent(): CompletableFuture<CallAgent> {
-        return callingSDKInitializer.createCallAgent()
+        if (isDisposed.get()) {
+            return CompletableFuture<CallAgent>().also {
+                it.completeExceptionally(IllegalStateException("Calling SDK wrapper is disposed"))
+            }
+        }
+        return callingSDKInitializer.createCallAgent().thenApply { agent ->
+            check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+            agent
+        }
     }
 
+    @Synchronized
     private fun connectCall(
         agent: CallAgent,
         audioOptions: OutgoingAudioOptions,
         videoOptions: OutgoingVideoOptions?
     ) {
+        check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
         if (callConfig.callType == CallType.ONE_TO_N_OUTGOING) {
             val startCallOptions = StartCallOptions()
             startCallOptions.outgoingAudioOptions = audioOptions
@@ -685,14 +728,21 @@ internal class CallingSDKWrapper(
 
     private fun createDeviceManager(): CompletableFuture<DeviceManager> {
         val deviceManagerCompletableFuture = getDeviceManagerCompletableFuture()
+        val client = callClient
+        if (isDisposed.get() || client == null) {
+            deviceManagerCompletableFuture.completeExceptionally(
+                IllegalStateException("Calling SDK client is unavailable")
+            )
+            return deviceManagerCompletableFuture
+        }
         if (deviceManagerCompletableFuture.isCompletedExceptionally ||
             !deviceManagerCompletableFuture.isDone
         ) {
-            callClient!!.getDeviceManager(context)
+            client.getDeviceManager(context)
                 .whenComplete { deviceManager: DeviceManager, getDeviceManagerError ->
-                    if (getDeviceManagerError != null) {
+                    if (isDisposed.get() || getDeviceManagerError != null) {
                         deviceManagerCompletableFuture.completeExceptionally(
-                            getDeviceManagerError
+                            getDeviceManagerError ?: IllegalStateException("Calling SDK wrapper is disposed")
                         )
                     } else {
                         deviceManagerCompletableFuture.complete(deviceManager)
@@ -703,21 +753,35 @@ internal class CallingSDKWrapper(
         return deviceManagerCompletableFuture
     }
 
+    @Synchronized
     private fun initializeCameras(): CompletableFuture<Void> {
-        if (camerasInitializedCompletableFuture == null) {
-            camerasInitializedCompletableFuture = CompletableFuture<Void>()
-            getDeviceManagerCompletableFuture().whenComplete { deviceManager, _ ->
-
-                completeCamerasInitializedCompletableFuture()
-                videoDevicesUpdatedListener =
-                    VideoDevicesUpdatedListener {
-                        completeCamerasInitializedCompletableFuture()
-                    }
-                deviceManager?.addOnCamerasUpdatedListener(videoDevicesUpdatedListener)
+        check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+        val existing = camerasInitializedCompletableFuture
+        if (existing != null) {
+            return existing
+        }
+        val result = CompletableFuture<Void>()
+        camerasInitializedCompletableFuture = result
+        getDeviceManagerCompletableFuture().whenComplete { deviceManager, error ->
+            synchronized(this) {
+                if (isDisposed.get() || error != null) {
+                    result.completeExceptionally(error ?: IllegalStateException("Calling SDK wrapper is disposed"))
+                } else {
+                    videoDevicesUpdatedListener =
+                        VideoDevicesUpdatedListener {
+                            synchronized(this) {
+                                if (!isDisposed.get()) {
+                                    completeCamerasInitializedCompletableFuture()
+                                }
+                            }
+                        }
+                    deviceManager?.addOnCamerasUpdatedListener(videoDevicesUpdatedListener)
+                    completeCamerasInitializedCompletableFuture()
+                }
             }
         }
 
-        return camerasInitializedCompletableFuture!!
+        return result
     }
 
     private fun cameraExist() = getDeviceManagerCompletableFuture().get().cameras.isNotEmpty()
@@ -784,8 +848,15 @@ internal class CallingSDKWrapper(
 
     private fun cleanupResources() {
         videoDevicesUpdatedListener?.let {
-            deviceManagerCompletableFuture?.get()?.removeOnCamerasUpdatedListener(it)
+            val deviceManager = deviceManagerCompletableFuture
+            if (deviceManager?.isCompletedExceptionally == false) {
+                deviceManager.getNow(null)?.removeOnCamerasUpdatedListener(it)
+            }
         }
+        val error = IllegalStateException("Calling SDK wrapper is disposed")
+        localVideoStreamCompletableFuture?.completeExceptionally(error)
+        camerasInitializedCompletableFuture?.completeExceptionally(error)
+        videoDevicesUpdatedListener = null
         callClient = null
         nullableCall = null
         localVideoStreamCompletableFuture = null
@@ -793,9 +864,6 @@ internal class CallingSDKWrapper(
         deviceManagerCompletableFuture = null
         endCallCompletableFuture?.complete(null)
     }
-
-    private fun canCreateLocalVideoStream() =
-        deviceManagerCompletableFuture != null || callClient != null
 
     private fun switchCameraAsyncAndroidTV(): CompletableFuture<CameraDeviceSelectionStatus> {
         val result = CompletableFuture<CameraDeviceSelectionStatus>()
