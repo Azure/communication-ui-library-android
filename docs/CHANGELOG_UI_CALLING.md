@@ -1,5 +1,10 @@
 # Azure Communication UI Calling Release History
 
+## 2.0.1 (Upcoming)
+
+### Other Changes
+- Update the GA Calling SDK dependency to 3.0.2.
+
 ## 2.0.0 (2026-09-22)
 
 ### Major Version Update
