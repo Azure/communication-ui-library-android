@@ -381,40 +381,22 @@ internal class CallingSDKWrapper(
         cameraState: CameraState,
         audioState: AudioState,
     ): CompletableFuture<Void> {
-        val startCallCompletableFuture = CompletableFuture<Void>()
-        createCallAgent().thenAccept { agent: CallAgent ->
-            synchronized(this) {
-                check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
-                val audioOptions = OutgoingAudioOptions()
-                audioOptions.isMuted = (audioState.operation != AudioOperationalStatus.ON)
-                // Camera startup may still be waiting for a local video stream.
-                if (camerasCountStateFlow.value != 0 && cameraState.operation != CameraOperationalStatus.OFF) {
-                    getLocalVideoStream().whenComplete { videoStream, error ->
-                        synchronized(this) {
-                            check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
-                            val videoOptions = OutgoingVideoOptions()
-                            if (error == null) {
-                                val localVideoStreams =
-                                    arrayOf(videoStream.native as NativeLocalVideoStream)
-                                videoOptions.setOutgoingVideoStreams(localVideoStreams.asList())
-                            }
-                            connectCall(agent, audioOptions, videoOptions)
-                            startCallCompletableFuture.complete(null)
+        return createCallAgent().thenCompose { agent ->
+            if (camerasCountStateFlow.value != 0 && cameraState.operation != CameraOperationalStatus.OFF) {
+                getLocalVideoStream().handle { videoStream, error ->
+                    synchronized(this) {
+                        check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                        val videoOptions = OutgoingVideoOptions()
+                        if (error == null) {
+                            videoOptions.setOutgoingVideoStreams(listOf(videoStream.native as NativeLocalVideoStream))
                         }
-                    }.exceptionally { error ->
-                        onJoinCallFailed(startCallCompletableFuture, error)
+                        videoOptions
                     }
-                } else {
-                    connectCall(agent, audioOptions, null)
-                    startCallCompletableFuture.complete(null)
-                }
+                }.thenCompose { videoOptions -> connectCall(agent, audioState, videoOptions) }
+            } else {
+                connectCall(agent, audioState, null)
             }
         }
-            .exceptionally { error ->
-                onJoinCallFailed(startCallCompletableFuture, error)
-            }
-
-        return startCallCompletableFuture
     }
 
     override fun turnOnVideoAsync(): CompletableFuture<LocalVideoStream> {
@@ -654,13 +636,47 @@ internal class CallingSDKWrapper(
         }
     }
 
-    @Synchronized
     private fun connectCall(
+        agent: CallAgent,
+        audioState: AudioState,
+        videoOptions: OutgoingVideoOptions?
+    ): CompletableFuture<Void> {
+        val acceptance = synchronized(this) {
+            check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+            val audioOptions = OutgoingAudioOptions()
+            audioOptions.isMuted = (audioState.operation != AudioOperationalStatus.ON)
+            if (callConfig.callType != CallType.ONE_TO_ONE_INCOMING) {
+                startOrJoinCall(agent, audioOptions, videoOptions)
+                return CompletableFuture.completedFuture(null)
+            }
+
+            val incomingCall = callingSDKInitializer.getIncomingCall()
+            if (incomingCall == null || callConfig.incomingCallId != incomingCall.id) {
+                throw CallCompositeException(
+                    "Incoming call not found",
+                    IllegalStateException()
+                )
+            }
+            val acceptCallOptions = AcceptCallOptions()
+            acceptCallOptions.outgoingVideoOptions = videoOptions
+            acceptCallOptions.outgoingAudioOptions = audioOptions
+            incomingCall.accept(context, acceptCallOptions)
+        }
+
+        return acceptance.toJavaUtil().thenAccept { acceptedCall ->
+            synchronized(this) {
+                check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
+                nullableCall = acceptedCall
+                callingSDKEventHandler.onCallCreated(call, callConfig.callType)
+            }
+        }
+    }
+
+    private fun startOrJoinCall(
         agent: CallAgent,
         audioOptions: OutgoingAudioOptions,
         videoOptions: OutgoingVideoOptions?
     ) {
-        check(!isDisposed.get()) { "Calling SDK wrapper is disposed" }
         if (callConfig.callType == CallType.ONE_TO_N_OUTGOING) {
             val startCallOptions = StartCallOptions()
             startCallOptions.outgoingAudioOptions = audioOptions
@@ -672,19 +688,6 @@ internal class CallingSDKWrapper(
                 )
             }
             nullableCall = agent.startCall(context, callConfig.participants, startCallOptions)
-            callingSDKEventHandler.onCallCreated(call, callConfig.callType)
-        } else if (callConfig.callType == CallType.ONE_TO_ONE_INCOMING) {
-            val incomingCall = callingSDKInitializer.getIncomingCall()
-            if (incomingCall == null || callConfig.incomingCallId != incomingCall.id) {
-                throw CallCompositeException(
-                    "Incoming call not found",
-                    IllegalStateException()
-                )
-            }
-            val acceptCallOptions = AcceptCallOptions()
-            videoOptions.let { acceptCallOptions.outgoingVideoOptions = videoOptions }
-            acceptCallOptions.outgoingAudioOptions = audioOptions
-            nullableCall = incomingCall.accept(context, acceptCallOptions)?.get()
             callingSDKEventHandler.onCallCreated(call, callConfig.callType)
         } else {
             val joinCallOptions = JoinCallOptions()
