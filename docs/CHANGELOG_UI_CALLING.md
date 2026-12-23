@@ -1,5 +1,10 @@
 # Azure Communication UI Calling Release History
 
+## Unreleased
+
+### Bug Fixes
+- Fix a crash when dismissing the call composite while the call agent is being created.
+
 ## 2.0.0 (2026-09-22)
 
 ### Major Version Update

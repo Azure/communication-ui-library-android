@@ -27,6 +27,8 @@ internal class CallingSDKInitializer(
     private val logger: Logger,
     private val callCompositeConfiguration: CallCompositeConfiguration
 ) {
+    private var isDisposed = false
+    private var isCreatingCallAgent = false
     private var callClientInternal: CallClient? = null
     private var callAgentCompletableFuture: CompletableFuture<CallAgent>? = null
     private var callClientCompletableFuture: CompletableFuture<CallClient>? = null
@@ -42,8 +44,11 @@ internal class CallingSDKInitializer(
         return incomingCall
     }
 
+    @Synchronized
     private fun isAnyCallActive(): Boolean {
-        return callAgentCompletableFuture?.get()?.calls?.isNotEmpty() ?: false
+        val future = callAgentCompletableFuture
+        return !isDisposed && future?.isDone == true && !future.isCompletedExceptionally &&
+            future.getNow(null)?.calls?.isNotEmpty() == true
     }
 
     fun registerPushNotification(
@@ -52,14 +57,19 @@ internal class CallingSDKInitializer(
         val completableFuture: CompletableFuture<Void> =
             CompletableFuture<Void>()
         createCallAgent().whenComplete { callAgent, callAgentError ->
-            if (callAgentError != null) {
-                completableFuture.completeExceptionally(callAgentError)
-            }
-            callAgent?.registerPushNotification(deviceRegistrationToken)?.whenComplete { result, exception ->
-                if (exception != null) {
-                    completableFuture.completeExceptionally(exception)
+            synchronized(this) {
+                if (isDisposed || callAgentError != null) {
+                    completableFuture.completeExceptionally(
+                        callAgentError ?: IllegalStateException("Calling SDK initializer is disposed")
+                    )
+                } else {
+                    callAgent?.registerPushNotification(deviceRegistrationToken)?.whenComplete { result, exception ->
+                        if (exception != null) {
+                            completableFuture.completeExceptionally(exception)
+                        }
+                        completableFuture.complete(result)
+                    }
                 }
-                completableFuture.complete(result)
             }
         }
         return completableFuture
@@ -69,20 +79,31 @@ internal class CallingSDKInitializer(
         val completableFuture: CompletableFuture<Void> =
             CompletableFuture<Void>()
         createCallAgent().whenComplete { callAgent, callAgentError ->
-            if (callAgentError != null) {
-                completableFuture.completeExceptionally(callAgentError)
-            }
-            callAgent?.unregisterPushNotification()?.whenComplete { result, exception ->
-                if (exception != null) {
-                    completableFuture.completeExceptionally(exception)
+            synchronized(this) {
+                if (isDisposed || callAgentError != null) {
+                    completableFuture.completeExceptionally(
+                        callAgentError ?: IllegalStateException("Calling SDK initializer is disposed")
+                    )
+                } else {
+                    callAgent?.unregisterPushNotification()?.whenComplete { result, exception ->
+                        if (exception != null) {
+                            completableFuture.completeExceptionally(exception)
+                        }
+                        completableFuture.complete(result)
+                    }
                 }
-                completableFuture.complete(result)
             }
         }
         return completableFuture
     }
 
+    @Synchronized
     fun setupCallClient(): CompletableFuture<CallClient>? {
+        if (isDisposed) {
+            return CompletableFuture<CallClient>().also {
+                it.completeExceptionally(IllegalStateException("Calling SDK initializer is disposed"))
+            }
+        }
         if (callClientCompletableFuture == null ||
             callClientCompletableFuture!!.isCompletedExceptionally
         ) {
@@ -99,9 +120,18 @@ internal class CallingSDKInitializer(
         return callClientCompletableFuture
     }
 
+    @Synchronized
     fun createCallAgent(): CompletableFuture<CallAgent> {
-        if (callAgentCompletableFuture == null || callAgentCompletableFuture!!.isCompletedExceptionally) {
-            callAgentCompletableFuture = CompletableFuture<CallAgent>()
+        if (isDisposed) {
+            return CompletableFuture<CallAgent>().also {
+                it.completeExceptionally(IllegalStateException("Calling SDK initializer is disposed"))
+            }
+        }
+        if (callAgentCompletableFuture == null ||
+            (!isCreatingCallAgent && callAgentCompletableFuture!!.isCompletedExceptionally)
+        ) {
+            val result = CompletableFuture<CallAgent>()
+            callAgentCompletableFuture = result
             val options = CallAgentOptions()
             callCompositeConfiguration.displayName?.let { options.displayName = it }
             callCompositeConfiguration.telecomManagerOptions?.let {
@@ -113,39 +143,86 @@ internal class CallingSDKInitializer(
 
             try {
                 setupCallClient()?.whenComplete { callClient, callAgentError ->
-                    if (callAgentError != null) {
-                        throw CallCompositeException("Failed to create call agent", callAgentError)
-                    }
-                    val createCallAgentFutureCompletableFuture = callClient.createCallAgent(
-                        callCompositeConfiguration.applicationContext,
-                        callCompositeConfiguration.credential,
-                        options
-                    )
-                    logger.info("creating call agent")
-                    createCallAgentFutureCompletableFuture.whenComplete { callAgent, error ->
-                        if (error != null) {
-                            callAgentCompletableFuture!!.completeExceptionally(error)
+                    synchronized(this) {
+                        if (isDisposed || callClient == null || callAgentError != null) {
+                            result.completeExceptionally(
+                                CallCompositeException(
+                                    "Failed to create call agent",
+                                    callAgentError ?: IllegalStateException("Calling SDK client is unavailable")
+                                )
+                            )
                         } else {
-                            callAgentCompletableFuture!!.complete(callAgent)
-
-                            callAgent.addOnIncomingCallListener(callCompositeIncomingCallListener)
+                            try {
+                                isCreatingCallAgent = true
+                                val pendingAgent = callClient.createCallAgent(
+                                    callCompositeConfiguration.applicationContext,
+                                    callCompositeConfiguration.credential,
+                                    options
+                                )
+                                logger.info("creating call agent")
+                                pendingAgent.whenComplete { callAgent, error ->
+                                    synchronized(this) {
+                                        isCreatingCallAgent = false
+                                        if (error != null) {
+                                            result.completeExceptionally(error)
+                                        } else if (isDisposed) {
+                                            callAgent?.dispose()
+                                            result.completeExceptionally(
+                                                IllegalStateException("Calling SDK initializer is disposed")
+                                            )
+                                        } else {
+                                            callAgent.addOnIncomingCallListener(callCompositeIncomingCallListener)
+                                            if (!result.complete(callAgent)) {
+                                                callAgent.removeOnIncomingCallListener(callCompositeIncomingCallListener)
+                                                callAgent.dispose()
+                                            }
+                                        }
+                                        if (isDisposed) {
+                                            cleanupResources()
+                                        }
+                                    }
+                                }
+                            } catch (error: Throwable) {
+                                isCreatingCallAgent = false
+                                result.completeExceptionally(error)
+                                if (isDisposed) {
+                                    cleanupResources()
+                                }
+                            }
                         }
                     }
                 }
             } catch (error: Throwable) {
-                callAgentCompletableFuture!!.completeExceptionally(error)
+                result.completeExceptionally(error)
             }
+            return result
         }
 
         return callAgentCompletableFuture!!
     }
 
+    @Synchronized
     fun dispose() {
+        if (isDisposed) {
+            return
+        }
+        isDisposed = true
         logger.info("dispose")
         incomingCall?.removeOnCallEndedListener(onIncomingCallEnded)
         incomingCall = null
-        callAgentCompletableFuture?.get()?.removeOnIncomingCallListener(callCompositeIncomingCallListener)
-        callAgentCompletableFuture?.get()?.dispose()
+        // The native completion owns cleanup while creation is pending, even if a caller cancels its future.
+        if (!isCreatingCallAgent) {
+            val future = callAgentCompletableFuture
+            if (future?.isDone == true && !future.isCompletedExceptionally) {
+                val agent = future.getNow(null)
+                agent?.removeOnIncomingCallListener(callCompositeIncomingCallListener)
+                agent?.dispose()
+            }
+            cleanupResources()
+        }
+    }
+
+    private fun cleanupResources() {
         callAgentCompletableFuture = null
         callClientInternal = null
         callClientCompletableFuture = null
@@ -175,21 +252,30 @@ internal class CallingSDKInitializer(
             completableFuture.completeExceptionally(IllegalStateException("Currently UI is busy with an active call - only one call is supported"))
         }
         createCallAgent().whenComplete { callAgent, callAgentError ->
-            if (callAgentError != null) {
-                completableFuture.completeExceptionally(callAgentError)
-            }
-            val pushNotificationInfo = PushNotificationInfo.fromMap(pushNotification.notificationInfo)
-            callAgent?.handlePushNotification(pushNotificationInfo)?.whenComplete { result, exception ->
-                if (exception != null) {
-                    completableFuture.completeExceptionally(exception)
+            synchronized(this) {
+                if (isDisposed || callAgentError != null) {
+                    completableFuture.completeExceptionally(
+                        callAgentError ?: IllegalStateException("Calling SDK initializer is disposed")
+                    )
+                } else {
+                    val pushNotificationInfo = PushNotificationInfo.fromMap(pushNotification.notificationInfo)
+                    callAgent?.handlePushNotification(pushNotificationInfo)?.whenComplete { result, exception ->
+                        if (exception != null) {
+                            completableFuture.completeExceptionally(exception)
+                        }
+                        completableFuture.complete(result)
+                    }
                 }
-                completableFuture.complete(result)
             }
         }
         return completableFuture
     }
 
+    @Synchronized
     private fun onIncomingCall(incomingCall: IncomingCall?) {
+        if (isDisposed) {
+            return
+        }
         if (isAnyCallActive()) {
             logger.info("Currently UI Library is busy with an active call - only one call is supported")
             return
@@ -222,7 +308,11 @@ internal class CallingSDKInitializer(
         }
     }
 
+    @Synchronized
     private fun onIncomingCallCancelled() {
+        if (isDisposed) {
+            return
+        }
         logger.info("Incoming call cancelled")
         incomingCall?.let { incomingCall ->
             incomingCall.callEndReason?.let { callEndReason ->
